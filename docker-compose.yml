@@ -1,0 +1,17 @@
+services:
+  api:
+    build: .
+    image: simu-transfer-api
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/simu.db
+      SIMU_SYMBOL: SIMU
+      TRANSFER_FROM: A
+      TRANSFER_TO: B
+    volumes:
+      - simu-data:/data
+    restart: unless-stopped
+
+volumes:
+  simu-data:
