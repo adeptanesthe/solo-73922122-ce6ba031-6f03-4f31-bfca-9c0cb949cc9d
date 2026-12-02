@@ -12,6 +12,15 @@ FastAPI 接单 + SQLite 存持仓。单标的(`SIMU`)、两账户(`A` → `B`)�
 - **失败与幂等**:签收校验失败(如实收 > 申请)时两边持仓与冻结照旧(事务回滚);同一转仓重复签收只入账一次,重送返回原结果。
 - **卖出回执**(`POST /accounts/{account}/sells`):列出所用批次(买入日、批次号、股数、每股成本)与总成本。
 
+### 转仓在途预约卖出
+
+- **预约**(`POST /transfers/{id}/sell-reservation`,body `{"qty_limit": N}`):转入方可在转仓在途时按转仓单预约模拟卖出,每张转仓单只接一笔。`qty_limit` 须为正整数且不超过申请股数(`qty_requested`),否则 422/400 且不落账。相同上限重送返回原预约(`replay:true`),改上限则 409 退回,原预约不变。
+- **签收生效后自动卖出**(两阶段):签收事务内先按原冻结顺序从**本单新到账批次**冻结预约占用股份并提交,股份从此刻起普通卖出取不走(即使回执还没生成);随后独立事务生成卖出回执。卖出数为 `min(qty_limit, 实收股数)`,回执只含本单到账批次,普通卖出的回执 `reservation_id`/`transfer_id` 为 `null`。
+- **零到账**:预约直接结单(`COMPLETED_ZERO`),不生成卖出回执。不足额签收时按实收数卖出,未用尽的上限不追加后续卖出。
+- **中断恢复**:预约状态机 `PENDING → SETTLING → COMPLETED / COMPLETED_ZERO`。`SETTLING` 表示签收已提交、回执待生成;重启(`create_app`)、按单查询预约、签收重送、普通卖出前都会自动补办,每笔预约最多一张卖出回执(唯一索引兜底)。
+- **查询**:`GET /transfers/{id}/sell-reservation` 按转仓单号返回预约状态、`qty_limit`、`qty_to_sell` 与已有回执 `sell`(未生成时为 `null`)。`GET /examples` 汇总了可直接在 /docs 试用的合成请求体。
+- **兼容**:预约或签收被拒时账面照旧;原有 API 字段保持不变;旧 SQLite 卷就地补列(`lots.source_transfer_id`、`sells.reservation_id`)后可续用,不重建表。
+
 ## 启动
 
 ```bash
@@ -60,6 +69,20 @@ python -m pytest tests/ -v           # 自测
 **6. 合并扣减** — `POST /accounts/B/sells`,body `{"qty":1000}`
 → 回执:先用 B 原有 `2023-12-20/批次1` 300 股 @1500 分,再用到账批次 `2024-01-05/批次1` 700 股 @1050 分。
 
+## 在 /docs 演示:在途预约卖出
+
+建议新起一套空库(或换一组账户数据)按下面顺序试:
+
+1. **开账** A `2024-01-05/批次1` 300 股 @1000 分;再 `POST /transfers` 申请 A→B 300 股。
+2. **预约卖出** `POST /transfers/1/sell-reservation`,body `{"qty_limit":300}`
+   → 201,`status: PENDING`、`sell: null`;此时 `GET /transfers/1/sell-reservation` 返回同样内容。
+   相同上限重送 → 201 且 `replay: true`;改上限 200 → 409,原预约不变。
+3. **不足额签收** `POST /transfers/1/receipt`,body `{"received_qty":200}`
+   → 返回体的 `reservation.status: COMPLETED`、`qty_to_sell: 200`、`sell.qty: 200`;回执 `lots` 只含本单到账批次 `2024-01-05/批次1`;`GET /accounts/B/position` 可见到账已卖、冻结归零。
+   `GET /transfers/1/sell-reservation` 可看到同一张 `sell` 回执(`sell_id` 非空)。
+4. **零到账结单**:另申请一笔转仓并预约,`receipt` 送 `{"received_qty":0}` → 预约 `COMPLETED_ZERO`、`sell: null`,`GET /accounts/B/sells` 不新增回执。
+5. **重启续办**:签收已提交但回执未生成时重启服务,`GET /transfers/{id}/sell-reservation` 会自动补出且仅补出一张卖出回执。
+
 `scripts/demo.sh` 与上述步骤一一对应,可命令行重放。
 
 ## API 一览
@@ -73,5 +96,7 @@ python -m pytest tests/ -v           # 自测
 | POST | `/transfers` | 申请转仓(冻结) |
 | GET | `/transfers`、`/transfers/{id}` | 转仓单查询 |
 | POST | `/transfers/{id}/receipt` | 签收(不足额入账、余股解冻、幂等) |
+| POST | `/transfers/{id}/sell-reservation` | 在途预约卖出(上限<=申请股数,相同上限幂等) |
+| GET | `/transfers/{id}/sell-reservation` | 按转仓单号查询预约状态与已有回执 |
 
 账户、标的可用环境变量 `TRANSFER_FROM` / `TRANSFER_TO` / `SIMU_SYMBOL` 调整。

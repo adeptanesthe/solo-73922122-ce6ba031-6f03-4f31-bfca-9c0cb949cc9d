@@ -42,3 +42,34 @@ curl -s -X POST "$BASE/accounts/B/sells" -H 'Content-Type: application/json' -d 
 step "7. 最终持仓"
 curl -s "$BASE/accounts/A/position" | pp
 curl -s "$BASE/accounts/B/position" | pp
+
+step "8. 在途预约卖出: 新申请一笔 A->B 300 股, 并预约上限 300"
+curl -s -X POST "$BASE/transfers" -H 'Content-Type: application/json' \
+  -d '{"from_account":"A","to_account":"B","qty":300}' | pp
+curl -s -X POST "$BASE/transfers/2/sell-reservation" -H 'Content-Type: application/json' \
+  -d '{"qty_limit":300}' | pp
+echo "--- 相同上限重送(应返回原预约 replay=true)"
+curl -s -X POST "$BASE/transfers/2/sell-reservation" -H 'Content-Type: application/json' \
+  -d '{"qty_limit":300}' | pp
+echo "--- 改上限(应 409 退回)"
+curl -s -o /dev/null -w 'HTTP %{http_code}\n' -X POST "$BASE/transfers/2/sell-reservation" \
+  -H 'Content-Type: application/json' -d '{"qty_limit":200}'
+
+step "9. 不足额签收 200 -> 自动按 min(300,200)=200 卖出, 只扣本单到账批次"
+curl -s -X POST "$BASE/transfers/2/receipt" -H 'Content-Type: application/json' \
+  -d '{"received_qty":200}' | pp
+curl -s "$BASE/transfers/2/sell-reservation" | pp
+
+step "10. 零到账: 新申请一笔 100 股并预约, 签收 0 -> 直接结单, 不生成卖出回执"
+curl -s -X POST "$BASE/transfers" -H 'Content-Type: application/json' \
+  -d '{"from_account":"A","to_account":"B","qty":100}' > /dev/null
+curl -s -X POST "$BASE/transfers/3/sell-reservation" -H 'Content-Type: application/json' \
+  -d '{"qty_limit":100}' > /dev/null
+curl -s -X POST "$BASE/transfers/3/receipt" -H 'Content-Type: application/json' \
+  -d '{"received_qty":0}' | pp
+curl -s "$BASE/transfers/3/sell-reservation" | pp
+
+step "11. 最终持仓与卖出回执"
+curl -s "$BASE/accounts/A/position" | pp
+curl -s "$BASE/accounts/B/position" | pp
+curl -s "$BASE/accounts/B/sells" | pp
